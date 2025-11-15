@@ -1,0 +1,129 @@
+#include <Wire.h>
+#include <U8g2lib.h>
+#include <math.h>
+
+// ======== I2C Bus Pins (ESP32-C3 SuperMini) ========
+// I2C0  → QMC5883L Compass
+#define QMC_SDA 8
+#define QMC_SCL 9
+#define QMC_ADDR 0x0D
+
+// I2C1  → OLED Display
+#define OLED_SDA 5
+#define OLED_SCL 6
+
+// ======== OLED (Software I²C) ========
+U8G2_SSD1306_128X64_NONAME_F_SW_I2C u8g2(
+  U8G2_R0,
+  OLED_SCL,
+  OLED_SDA,
+  U8X8_PIN_NONE
+);
+
+// ======== QMC5883L Low-Level Driver ========
+void qmc_write(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(QMC_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+void qmc_init() {
+  qmc_write(0x0B, 0x01);  // Set/Reset period
+  qmc_write(0x09, 0x1D);  // OSR=512, RNG=8G, ODR=50 Hz, continuous mode
+  delay(10);
+}
+
+bool qmc_read(int16_t &x, int16_t &y, int16_t &z) {
+  Wire.beginTransmission(QMC_ADDR);
+  Wire.write(0x00);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(QMC_ADDR, (uint8_t)6) != 6) return false;
+  uint8_t xl = Wire.read(), xh = Wire.read();
+  uint8_t yl = Wire.read(), yh = Wire.read();
+  uint8_t zl = Wire.read(), zh = Wire.read();
+  x = (int16_t)((xh << 8) | xl);
+  y = (int16_t)((yh << 8) | yl);
+  z = (int16_t)((zh << 8) | zl);
+  return true;
+}
+
+// ======== Calibration ========
+const float offX = -1042.50;
+const float offY = -141.00;
+const float offZ = -1695.00;
+const float scaleX = 0.75;
+const float scaleY = 0.76;
+const float scaleZ = 2.90;
+const float headingOffset = 30.0;   // alignment correction in degrees
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  // Hardware I2C for QMC (I2C0)
+  Wire.begin(QMC_SDA, QMC_SCL, 100000);
+  qmc_init();
+
+  // OLED (Software I2C)
+  u8g2.begin();
+  u8g2.setFont(u8g2_font_6x10_tf);
+
+  Serial.println("=== ESP32-C3 QMC5883L Calibrated Compass ===");
+}
+
+void loop() {
+  int16_t rawX, rawY, rawZ;
+  if (!qmc_read(rawX, rawY, rawZ)) {
+    Serial.println("Sensor read failed!");
+    delay(250);
+    return;
+  }
+
+  // Apply calibration
+  float x = (rawX - offX) * scaleX;
+  float y = (rawY - offY) * scaleY;
+  float z = (rawZ - offZ) * scaleZ;
+
+  // Compute heading
+  float headingRad = atan2(y, x);
+  float headingDeg = headingRad * (180.0 / M_PI);
+  if (headingDeg < 0) headingDeg += 360.0;
+
+  // Apply correction
+  headingDeg += headingOffset;
+  if (headingDeg >= 360.0) headingDeg -= 360.0;
+
+  // Determine cardinal direction
+  const char* dir;
+  if (headingDeg >= 337.5 || headingDeg < 22.5) dir = "N";
+  else if (headingDeg < 67.5) dir = "NE";
+  else if (headingDeg < 112.5) dir = "E";
+  else if (headingDeg < 157.5) dir = "SE";
+  else if (headingDeg < 202.5) dir = "S";
+  else if (headingDeg < 247.5) dir = "SW";
+  else if (headingDeg < 292.5) dir = "W";
+  else dir = "NW";
+
+  // --- Serial Output ---
+  Serial.print("Heading: ");
+  Serial.print(headingDeg, 1);
+  Serial.print("°  (");
+  Serial.print(headingRad, 2);
+  Serial.print(" rad)  Dir: ");
+  Serial.println(dir);
+
+  // --- OLED Output ---
+  u8g2.clearBuffer();
+  u8g2.drawStr(0, 12, "QMC5883L Heading:");
+  char buf[32];
+  snprintf(buf, sizeof(buf), "Deg: %.1f", headingDeg);
+  u8g2.drawStr(0, 28, buf);
+  snprintf(buf, sizeof(buf), "Rad: %.2f", headingRad);
+  u8g2.drawStr(0, 42, buf);
+  snprintf(buf, sizeof(buf), "Dir: %s", dir);
+  u8g2.drawStr(0, 56, buf);
+  u8g2.sendBuffer();
+
+  delay(250);
+}
